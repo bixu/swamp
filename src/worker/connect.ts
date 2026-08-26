@@ -45,6 +45,7 @@ import {
   type WorkerDispatchEvent,
 } from "./dispatch_handler.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
+import { diagnoseTlsError, getEnvCaCerts } from "../cli/remote_run.ts";
 
 const logger = getSwampLogger(["worker", "connect"]);
 
@@ -52,11 +53,23 @@ const logger = getSwampLogger(["worker", "connect"]);
 // HTTP/2-capable reverse proxies. See: https://github.com/denoland/deno/issues/16923
 //
 // Caveat: this flag causes Deno to mask all TLS errors as "HTTP/2 not
-// supported by this client" in the WebSocket code path. The CLI side
-// (remote_run.ts) diagnoses the real error; here we log it as-is since
-// the worker connect loop retries and the serve-side startup warning
-// catches the most common cert issue (CA:TRUE).
-const wsHttpClient = Deno.createHttpClient({ http2: false });
+// supported by this client" in the WebSocket code path. When the mask
+// surfaces we defer to `diagnoseTlsError` (below) to fetch-probe the real
+// cause, matching the CLI-side behaviour in remote_run.ts.
+//
+// SWAMP_CA_CERT extends trust for private/internal orchestrator certs the
+// pod's OS trust store doesn't cover (containers built on distro images
+// without ca-certificates hit this).
+const H2_MASKED_ERROR = "HTTP/2 not supported by this client";
+let cachedWsHttpClient: Deno.HttpClient | undefined;
+function getWsHttpClient(): Deno.HttpClient {
+  if (cachedWsHttpClient) return cachedWsHttpClient;
+  const caCerts = getEnvCaCerts();
+  cachedWsHttpClient = caCerts?.length
+    ? Deno.createHttpClient({ http2: false, caCerts })
+    : Deno.createHttpClient({ http2: false });
+  return cachedWsHttpClient;
+}
 
 /** Refresh the session credential when 2/3 of its lifetime has elapsed. */
 const REFRESH_FRACTION = 2 / 3;
@@ -358,7 +371,7 @@ function connectOnce(args: ConnectOnceArgs): Promise<string> {
   const { options, instanceUuid, machineId, session } = args;
   return new Promise<string>((resolve, reject) => {
     const defaultCreate = (url: string, headers?: Record<string, string>) => {
-      const opts: Record<string, unknown> = { client: wsHttpClient };
+      const opts: Record<string, unknown> = { client: getWsHttpClient() };
       if (headers && Object.keys(headers).length > 0) {
         opts.headers = headers;
       }
@@ -491,6 +504,19 @@ function connectOnce(args: ConnectOnceArgs): Promise<string> {
         (parts.length > 0 ? ` (${parts.join(": ")})` : "");
       if (enrolled) {
         finish(`control socket closed${detail}`);
+      } else if (connectErrorDetail.includes(H2_MASKED_ERROR)) {
+        // The mask hides the real TLS error. Fetch-probe and surface it so
+        // the retry loop's log names the actual cause (untrusted issuer,
+        // CA:TRUE cert, expired, etc.) instead of a red herring.
+        diagnoseTlsError(options.url).then((diagnosis) => {
+          const enriched = diagnosis
+            ? `socket closed before enrollment: ${diagnosis}`
+            : `socket closed before enrollment${detail}`;
+          finish(enriched, new Error(enriched));
+        }).catch(() => {
+          const reason = `socket closed before enrollment${detail}`;
+          finish(reason, new Error(reason));
+        });
       } else {
         const reason = `socket closed before enrollment${detail}`;
         finish(reason, new Error(reason));

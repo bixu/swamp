@@ -397,7 +397,12 @@ async function classifyConnectionError(
   return originalMessage;
 }
 
-const wsHttpClient = Deno.createHttpClient({});
+// Force HTTP/1.1 ALPN for wss:// so the WebSocket upgrade succeeds through
+// HTTP/2-capable reverse proxies (Traefik, Caddy, nginx). Deno's WS layer
+// does not implement RFC 8441 Extended CONNECT, so any h2-negotiated
+// connection dies with an "unspecific protocol error" the moment the client
+// tries to Upgrade. See https://github.com/denoland/deno/issues/16923.
+const wsHttpClient = Deno.createHttpClient({ http2: false });
 
 let resolvedEnvCaCerts: string[] | undefined;
 
@@ -459,6 +464,7 @@ function createSocket(
   if (effectiveCaCerts?.length) {
     if (!cachedCaCertClient) {
       cachedCaCertClient = Deno.createHttpClient({
+        http2: false,
         caCerts: effectiveCaCerts,
       });
     }

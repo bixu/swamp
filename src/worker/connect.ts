@@ -49,7 +49,10 @@ import { diagnoseTlsMessage } from "../cli/remote_run.ts";
 
 const logger = getSwampLogger(["worker", "connect"]);
 
-const defaultHttpClient = Deno.createHttpClient({});
+// Same rationale as remote_run.ts: force HTTP/1.1 ALPN so the WS upgrade
+// succeeds through h2-capable reverse proxies. #2268 removed this and broke
+// enrollment against Traefik/nginx/Caddy fronted deployments (Lab #1843).
+const defaultHttpClient = Deno.createHttpClient({ http2: false });
 
 /** Refresh the session credential when 2/3 of its lifetime has elapsed. */
 const REFRESH_FRACTION = 2 / 3;
@@ -142,7 +145,7 @@ export async function runWorker(
     await Deno.makeTempDir({ prefix: "swamp-worker-cache-" });
   const machineId = await loadOrCreateMachineId(cacheDir);
   const httpClient = options.caCerts?.length
-    ? Deno.createHttpClient({ caCerts: options.caCerts })
+    ? Deno.createHttpClient({ http2: false, caCerts: options.caCerts })
     : defaultHttpClient;
 
   const concurrency = options.concurrency ?? 1;
